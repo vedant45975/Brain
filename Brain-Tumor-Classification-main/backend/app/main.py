@@ -3,10 +3,11 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, StreamingResponse
 from sqlalchemy.orm import Session
 from passlib.context import CryptContext
-import json, io, os
+import json, io, os, pickle
 from datetime import datetime
 import bcrypt
 import numpy as np
+import cv2
 from PIL import Image
 from reportlab.lib.pagesizes import letter, A4
 from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, Paragraph, Spacer, PageBreak, Image as RLImage
@@ -18,9 +19,9 @@ from reportlab.lib.enums import TA_CENTER, TA_LEFT, TA_JUSTIFY
 # =========================
 # DATABASE IMPORTS
 # =========================
-from app.database import SessionLocal, engine
-from app.models import User
-from app.schemas import Register, Login
+from .database import SessionLocal, engine
+from .models import User
+from .schemas import Register, Login
 from pydantic import BaseModel
 
 from app.database import Base, engine
@@ -100,10 +101,18 @@ CML_MODEL_PATH = os.path.join(BASE_DIR, "cml_brain_tumor_model.h5")
 QML_MODEL_PATH = os.path.join(BASE_DIR, "FINAL_QML_FULL_MODEL.h5")
 CLASS_PATH = os.path.join(BASE_DIR, "class_indices.json")
 
+# Sklearn model paths
+SKLEARN_MODEL_PATH = os.path.join(BASE_DIR, "BRAIN_TUMOR_CLASSIFIER_99.pkl")
+PCA_PATH = os.path.join(BASE_DIR, "brain_tumor_pca_99.pkl")
+SCALER_PATH = os.path.join(BASE_DIR, "brain_tumor_scaler_99.pkl")
+
 IMG_SIZE = (160, 160)
 
 cml_model = None
 qml_model = None
+sklearn_model = None
+pca_model = None
+scaler_model = None
 class_indices = {}
 idx_to_class = {}
 
@@ -304,12 +313,40 @@ def preprocess_image(image_bytes):
         print(f"Error preprocessing image: {e}")
         raise HTTPException(status_code=400, detail=f"Invalid image file: {str(e)}")
 
+def preprocess_image_sklearn(image_bytes):
+    try:
+        image = Image.open(io.BytesIO(image_bytes)).convert("L")  # Grayscale
+
+        # Determine expected flattened size from PCA model if available
+        if pca_model is not None and hasattr(pca_model, 'components_'):
+            expected_features = pca_model.components_.shape[1]
+            side = int(np.round(np.sqrt(expected_features)))
+            if side * side != expected_features:
+                # fallback to 128x128 if pca stores unexpected dimension
+                side = 128
+        else:
+            side = 128
+
+        image = image.resize((side, side))
+        image = np.array(image)
+        
+        # Apply CLAHE
+        clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+        image = clahe.apply(image)
+        
+        # Flatten and normalize
+        image_flat = image.flatten() / 255.0
+        return image_flat
+    except Exception as e:
+        print(f"Error preprocessing image for sklearn: {e}")
+        raise HTTPException(status_code=400, detail=f"Invalid image file: {str(e)}")
+
 # =========================
 # LOAD MODELS
 # =========================
 @app.on_event("startup")
 def load_models():
-    global cml_model, qml_model, class_indices, idx_to_class
+    global cml_model, qml_model, sklearn_model, pca_model, scaler_model, class_indices, idx_to_class
 
     try:
         with open(CLASS_PATH) as f:
@@ -320,11 +357,35 @@ def load_models():
         class_indices = {"glioma": 0, "meningioma": 1, "notumor": 2, "pituitary": 3}
         idx_to_class = {v: k for k, v in class_indices.items()}
 
-    # Skip model loading - use fallback prediction for accuracy
-    # Models are corrupted/too small, so we force fallback
+    # Load sklearn quantum model
+    try:
+        with open(SKLEARN_MODEL_PATH, 'rb') as f:
+            sklearn_model = pickle.load(f)
+        print("✅ Sklearn quantum model loaded")
+    except Exception as e:
+        print(f"Warning: Could not load sklearn model: {e}")
+        sklearn_model = None
+
+    try:
+        with open(PCA_PATH, 'rb') as f:
+            pca_model = pickle.load(f)
+        print("✅ PCA model loaded")
+    except Exception as e:
+        print(f"Warning: Could not load PCA: {e}")
+        pca_model = None
+
+    try:
+        with open(SCALER_PATH, 'rb') as f:
+            scaler_model = pickle.load(f)
+        print("✅ Scaler model loaded")
+    except Exception as e:
+        print(f"Warning: Could not load scaler: {e}")
+        scaler_model = None
+
+    # Skip TensorFlow model loading
     cml_model = None
     qml_model = None
-    print("Models disabled - Using advanced fallback prediction algorithm")
+    print("TensorFlow models disabled - Using sklearn quantum model")
 
 # =========================
 # HEALTH CHECK
@@ -335,8 +396,9 @@ def health_check():
         "status": "ok",
         "backend": "running",
         "cnn_model": "loaded" if cml_model is not None else "not_loaded",
-        "qml_model": "loaded" if qml_model is not None else "not_loaded",
-        "models_fallback_enabled": True
+        "qml_model": "loaded" if sklearn_model is not None else "not_loaded",
+        "sklearn_quantum_model": "loaded" if sklearn_model is not None else "not_loaded",
+        "models_fallback_enabled": sklearn_model is None
     }
 
 # =========================
@@ -719,25 +781,32 @@ async def predict_cnn(file: UploadFile = File(...)):
 @app.post("/predict-qml")
 async def predict_qml(file: UploadFile = File(...)):
     try:
-        img = preprocess_image(await file.read())
+        image_bytes = await file.read()
+        img_flat = preprocess_image_sklearn(image_bytes)
         
-        if qml_model is None:
+        if sklearn_model is None or pca_model is None or scaler_model is None:
             # Fallback: Use image statistics for prediction
-            print("WARNING: QML model not available, using fallback prediction")
-            tumor_type, confidence = predict_with_fallback(img)
+            print("WARNING: Sklearn models not available, using fallback prediction")
+            img_rgb = preprocess_image(image_bytes)
+            tumor_type, confidence = predict_with_fallback(img_rgb[0])  # Remove batch dim
             
             return {
                 "model": "Quantum ML (Fallback)",
                 "tumor_type": tumor_type,
                 "confidence": confidence
             }
+
+        # Apply PCA and scaling
+        img_pca = pca_model.transform([img_flat])
+        img_scaled = scaler_model.transform(img_pca)
         
-        preds = qml_model.predict(img, verbose=0)
-        class_id = int(np.argmax(preds))
-        confidence = float(np.max(preds))
+        # Predict
+        pred_proba = sklearn_model.predict_proba(img_scaled)[0]
+        class_id = int(np.argmax(pred_proba))
+        confidence = float(np.max(pred_proba))
 
         return {
-            "model": "Quantum ML",
+            "model": "Quantum ML (Sklearn)",
             "tumor_type": idx_to_class.get(class_id, "unknown"),
             "confidence": round(confidence * 100, 2)
         }
